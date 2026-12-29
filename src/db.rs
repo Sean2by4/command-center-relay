@@ -306,6 +306,23 @@ impl Database {
 
     // --- Config ---
 
+    // Compare the exact stored snapshot in one SQL statement. No stale writer
+    // can replace a newer revision, even from another server process.
+    pub fn replace_workspace(&self, key: &str, prior: Option<&str>, next: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let changed = match prior {
+            Some(old) => conn.execute(
+                "UPDATE config SET value=?1 WHERE key=?2 AND value=?3",
+                params![next, key, old],
+            )?,
+            None => conn.execute(
+                "INSERT INTO config (key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+                params![key, next],
+            )?,
+        };
+        Ok(changed == 1)
+    }
+
     pub fn get_config(&self, key: &str) -> Result<Option<String>, DbError> {
         let conn = self.conn.lock().unwrap();
         let value: Option<String> = conn
@@ -606,6 +623,18 @@ mod tests {
 
         db.remove_device("dev-1").unwrap();
         assert!(db.get_device("dev-1").is_err());
+    }
+
+    #[test]
+    fn workspace_rejects_stale_writes() {
+        let db = test_db();
+        let key = "workspace:anna:notes";
+        assert!(db.replace_workspace(key, None, "a").unwrap());
+        assert!(!db.replace_workspace(key, None, "b").unwrap());
+        assert!(db.replace_workspace(key, Some("a"), "c").unwrap());
+        assert!(!db.replace_workspace(key, Some("a"), "d").unwrap());
+        assert_eq!(db.get_config(key).unwrap().as_deref(), Some("c"));
+        assert!(db.get_config("workspace:max:notes").unwrap().is_none());
     }
 
     #[test]

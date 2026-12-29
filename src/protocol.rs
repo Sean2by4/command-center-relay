@@ -93,6 +93,13 @@ pub enum ControlMessage {
         server_version: Option<String>,
     },
 
+    #[serde(rename = "workspace_v1")]
+    Workspace {
+        section: String,
+        revision: Option<u64>,
+        value: Option<serde_json::Value>,
+    },
+
     // --- Auth ---
     #[serde(rename = "auth")]
     Auth {

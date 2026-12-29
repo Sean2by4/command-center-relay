@@ -475,8 +475,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String) {
         client_version: None,
         server_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
-    let _ = outbound_tx
-        .send(WsMessage::Text(serde_json::to_string(&hello).unwrap()));
+    let mut greeting = serde_json::to_value(hello).unwrap();
+    greeting["workspaceV1"] = serde_json::json!(true);
+    let _ = outbound_tx.send(WsMessage::Text(greeting.to_string()));
 
     let mut role = ConnectionRole::Unauthenticated;
     let mut ping_misses = 0u32;
@@ -649,6 +650,46 @@ async fn handle_control_message(
     ip: &str,
 ) {
     match msg {
+        ControlMessage::Workspace { section, revision, value } => {
+            let ConnectionRole::Client { username, device_id, .. } = role else { return };
+            if username.as_str() != "anna"
+                || !matches!(section.as_str(), "appearance" | "notes" | "projects")
+                || !device::is_device_registered(state.auth.db(), device_id, username)
+            {
+                return;
+            }
+            let key = format!("workspace:{username}:{section}");
+            let db = state.auth.db();
+            let result = (|| -> Option<serde_json::Value> {
+                let raw = db.get_config(&key).ok()?;
+                let current = match raw.as_deref() {
+                    None => serde_json::json!({"revision":0,"value":null}),
+                    Some(text) => serde_json::from_str(text).ok()?,
+                };
+                match (revision, value) {
+                    (None, None) => Some(current),
+                    (Some(version), Some(data)) => {
+                        let n = current["revision"].as_u64()?;
+                        if *version != n {
+                            return Some(current);
+                        }
+                        if (section == "notes" && !data.is_array())
+                            || (section != "notes" && !data.is_object()) {
+                            return None;
+                        }
+                        let next = serde_json::json!({"revision":n.checked_add(1)?,"value":data});
+                        let encoded = next.to_string();
+                        if encoded.len() > 192 * 1024 || !db.replace_workspace(&key, raw.as_deref(), &encoded).ok()? {
+                            return None;
+                        }
+                        Some(next)
+                    }
+                    _ => None,
+                }
+            })();
+            let response = serde_json::json!({"type":"workspace_result","section":section,"snapshot":result});
+            let _ = outbound_tx.send(WsMessage::Text(response.to_string()));
+        }
         ControlMessage::Hello { .. } => {
             // Client hello acknowledged (we already sent server hello)
         }
@@ -2193,6 +2234,33 @@ mod tests {
         let auth = AuthManager::new(db).unwrap();
         let data_dir = std::env::temp_dir().join(format!("cc-relay-test-{}", uuid::Uuid::new_v4()));
         Arc::new(AppState::new(Broker::new(), auth, push, data_dir))
+    }
+
+    #[tokio::test]
+    async fn workspace_is_scoped_to_registered_anna_clients() {
+        let state = test_state();
+        let (tx, mut rx) = test_conn();
+        let db = state.auth.db();
+        let write = ControlMessage::Workspace {
+            section: "notes".into(),
+            revision: Some(0),
+            value: Some(serde_json::json!([])),
+        };
+        for name in ["max", "anna"] {
+            db.create_account(name, "hash", None, None).unwrap();
+            let id = device::register_device(db, name, "Laptop", None).unwrap();
+            let mut role = ConnectionRole::Client { username: name.into(), device_id: id };
+            handle_control_message(&write, &mut role, &state, &tx, "127.0.0.1").await;
+            if name == "max" {
+                assert!(rx.try_recv().is_err());
+                assert!(db.get_config("workspace:anna:notes").unwrap().is_none());
+                continue;
+            }
+            let WsMessage::Text(msg) = rx.try_recv().unwrap() else { panic!() };
+            let reply: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(reply["snapshot"]["revision"], 1);
+            assert_eq!(reply["snapshot"]["value"], serde_json::json!([]));
+        }
     }
 
     fn test_conn() -> (ConnTx, mpsc::UnboundedReceiver<WsMessage>) {
